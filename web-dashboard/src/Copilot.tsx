@@ -78,14 +78,20 @@ interface CopilotSession {
 interface AiPublicConfig {
     enabled: boolean;
     hasKey: boolean;
-    provider?: 'anthropic' | 'deepseek';
+    provider?: 'anthropic' | 'deepseek' | 'vertex';
+    hasAnthropicKey?: boolean;
     keyMasked: string;
     hasDeepseekKey?: boolean;
     maskedDeepseekKey?: string;
+    hasVertexConfig?: boolean;
+    vertexProjectId?: string;
+    vertexLocation?: string;
+    vertexAuthType?: 'authorized_user' | 'service_account' | 'access_token';
+    maskedVertexCredentials?: string;
     defaultModel: string;
     requireConfirmation: boolean;
     systemPromptCustom?: string;
-    models: Array<{ id: string; name: string; description: string; provider?: 'anthropic' | 'deepseek' }>;
+    models: Array<{ id: string; name: string; description: string; provider?: 'anthropic' | 'deepseek' | 'vertex' }>;
 }
 
 interface CopilotProps {
@@ -134,8 +140,11 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
     const [isStreaming, setIsStreaming] = useState(false);
     const [sidebarOpen, setSidebarOpen] = useState(!isDrawer);
     const [showKeyModal, setShowKeyModal] = useState(false);
-    const [modalProvider, setModalProvider] = useState<'anthropic' | 'deepseek'>('anthropic');
+    const [modalProvider, setModalProvider] = useState<'anthropic' | 'deepseek' | 'vertex'>('anthropic');
     const [newApiKey, setNewApiKey] = useState('');
+    const [modalVertexProjectId, setModalVertexProjectId] = useState('');
+    const [modalVertexLocation, setModalVertexLocation] = useState('global');
+    const [modalVertexCredentials, setModalVertexCredentials] = useState('');
     const [isTestingKey, setIsTestingKey] = useState(false);
     const [isSavingKey, setIsSavingKey] = useState(false);
     const [customGuidelines, setCustomGuidelines] = useState('');
@@ -202,11 +211,17 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                 setConfig(cfg);
                 if (cfg.provider) {
                     setModalProvider(cfg.provider);
-                } else if (cfg.hasDeepseekKey && !cfg.hasKey) {
+                } else if (cfg.hasDeepseekKey && !cfg.hasAnthropicKey) {
                     setModalProvider('deepseek');
+                } else if (cfg.hasVertexConfig && !cfg.hasAnthropicKey) {
+                    setModalProvider('vertex');
                 }
+                if (cfg.vertexProjectId !== undefined) setModalVertexProjectId(cfg.vertexProjectId || '');
+                if (cfg.vertexLocation !== undefined) setModalVertexLocation(cfg.vertexLocation || 'global');
                 if (cfg.defaultModel) {
-                    if (cfg.provider === 'deepseek' || (cfg.hasDeepseekKey && !cfg.hasKey)) {
+                    if (cfg.provider === 'vertex' || (cfg.hasVertexConfig && !cfg.hasAnthropicKey && !cfg.hasDeepseekKey)) {
+                        setSelectedModel(cfg.defaultModel.startsWith('gemini-') ? cfg.defaultModel : 'gemini-3.8-flash');
+                    } else if (cfg.provider === 'deepseek' || (cfg.hasDeepseekKey && !cfg.hasAnthropicKey)) {
                         setSelectedModel(cfg.defaultModel.startsWith('deepseek-') ? cfg.defaultModel : 'deepseek-chat');
                     } else {
                         setSelectedModel(cfg.defaultModel);
@@ -252,8 +267,16 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                 const session: CopilotSession = data.session || data;
                 setMessages(session.messages || []);
                 if (session.model) {
-                    if (session.model.startsWith('claude-') && config && !config.hasKey && config.hasDeepseekKey) {
-                        setSelectedModel(config.defaultModel?.startsWith('deepseek-') ? config.defaultModel : 'deepseek-chat');
+                    if (session.model.startsWith('claude-') && config && !config.hasAnthropicKey) {
+                        if (config.hasVertexConfig && config.provider === 'vertex') {
+                            setSelectedModel(config.defaultModel?.startsWith('gemini-') ? config.defaultModel : 'gemini-3.8-flash');
+                        } else if (config.hasDeepseekKey) {
+                            setSelectedModel(config.defaultModel?.startsWith('deepseek-') ? config.defaultModel : 'deepseek-chat');
+                        } else if (config.hasVertexConfig) {
+                            setSelectedModel(config.defaultModel?.startsWith('gemini-') ? config.defaultModel : 'gemini-3.8-flash');
+                        } else {
+                            setSelectedModel(session.model);
+                        }
                     } else {
                         setSelectedModel(session.model);
                     }
@@ -322,7 +345,20 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                 systemPromptCustom: customGuidelines.trim()
             };
 
-            if (newApiKey.trim()) {
+            if (modalProvider === 'vertex') {
+                if (modalVertexProjectId.trim() || modalVertexCredentials.trim()) {
+                    bodyPayload.provider = 'vertex';
+                    bodyPayload.vertexProjectId = modalVertexProjectId.trim();
+                    bodyPayload.vertexLocation = modalVertexLocation.trim() || 'global';
+                    if (modalVertexCredentials.trim()) {
+                        bodyPayload.vertexCredentials = modalVertexCredentials.trim();
+                    }
+                    if (!selectedModel.startsWith('gemini-')) {
+                        bodyPayload.defaultModel = 'gemini-3.8-flash';
+                        setSelectedModel('gemini-3.8-flash');
+                    }
+                }
+            } else if (newApiKey.trim()) {
                 bodyPayload.provider = modalProvider;
                 if (modalProvider === 'deepseek') {
                     bodyPayload.deepseekApiKey = newApiKey.trim();
@@ -330,10 +366,10 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                     bodyPayload.apiKey = newApiKey.trim();
                 }
 
-                if (modalProvider === 'deepseek' && selectedModel.startsWith('claude-')) {
+                if (modalProvider === 'deepseek' && !selectedModel.startsWith('deepseek-')) {
                     bodyPayload.defaultModel = 'deepseek-chat';
                     setSelectedModel('deepseek-chat');
-                } else if (modalProvider === 'anthropic' && selectedModel.startsWith('deepseek-')) {
+                } else if (modalProvider === 'anthropic' && !selectedModel.startsWith('claude-')) {
                     bodyPayload.defaultModel = 'claude-sonnet-4-5-20250929';
                     setSelectedModel('claude-sonnet-4-5-20250929');
                 }
@@ -348,8 +384,11 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                 const data = await res.json();
                 const updated: AiPublicConfig = data.config || data;
                 setConfig(updated);
+                if (updated.vertexProjectId) setModalVertexProjectId(updated.vertexProjectId);
+                if (updated.vertexLocation) setModalVertexLocation(updated.vertexLocation);
                 setShowKeyModal(false);
                 setNewApiKey('');
+                setModalVertexCredentials('');
                 toast.success('Copilot settings saved securely!');
             } else {
                 toast.error('Failed to save settings');
@@ -362,20 +401,34 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
     };
 
     const handleTestKey = async () => {
-        if (!newApiKey.trim()) return;
+        if (modalProvider === 'vertex') {
+            if (!modalVertexCredentials.trim() && !config?.hasVertexConfig) return;
+        } else if (!newApiKey.trim()) {
+            return;
+        }
         setIsTestingKey(true);
         try {
+            const payload = modalProvider === 'vertex'
+                ? {
+                    provider: 'vertex',
+                    vertexProjectId: modalVertexProjectId.trim(),
+                    vertexLocation: modalVertexLocation.trim() || 'global',
+                    ...(modalVertexCredentials.trim() ? { vertexCredentials: modalVertexCredentials.trim() } : {})
+                }
+                : {
+                    apiKey: newApiKey.trim(),
+                    provider: modalProvider
+                };
+
             const res = await fetch('/api/copilot/test-key', {
                 method: 'POST',
                 headers: authHeaders,
-                body: JSON.stringify({
-                    apiKey: newApiKey.trim(),
-                    provider: modalProvider
-                })
+                body: JSON.stringify(payload)
             });
             const data = await res.json();
             if (data.success || data.valid) {
-                toast.success(`API Key validated successfully with ${modalProvider === 'deepseek' ? 'DeepSeek' : 'Anthropic'}!`);
+                const label = modalProvider === 'vertex' ? 'GCP Vertex AI' : (modalProvider === 'deepseek' ? 'DeepSeek' : 'Anthropic');
+                toast.success(`Credentials validated successfully with ${label}!`);
             } else {
                 toast.error(`Validation failed: ${data.error}`);
             }
@@ -734,18 +787,22 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                             <Key size={14} className={config?.hasKey ? "text-emerald-400" : "text-amber-400"} />
                             <div className="flex flex-col">
                                 <span className="text-[10px] font-black uppercase tracking-wider text-text-muted">
-                                    {config?.provider === 'deepseek' || (config?.hasDeepseekKey && !config?.hasKey) ? 'DeepSeek BYOK' : 'Anthropic BYOK'}
+                                    {config?.provider === 'vertex'
+                                        ? 'GCP Vertex AI'
+                                        : (config?.provider === 'deepseek' || (config?.hasDeepseekKey && !config?.hasAnthropicKey) ? 'DeepSeek BYOK' : 'Anthropic BYOK')}
                                 </span>
                                 <span className="text-xs font-mono text-text-secondary truncate max-w-[120px]">
-                                    {config?.provider === 'deepseek'
-                                        ? (config.maskedDeepseekKey || config.keyMasked || 'No API Key')
-                                        : (config?.keyMasked || config?.maskedDeepseekKey || 'No API Key')}
+                                    {config?.provider === 'vertex'
+                                        ? (config.maskedVertexCredentials || config.vertexProjectId || 'Not Configured')
+                                        : (config?.provider === 'deepseek'
+                                            ? (config.maskedDeepseekKey || config.keyMasked || 'No API Key')
+                                            : (config?.keyMasked || config?.maskedDeepseekKey || config?.maskedVertexCredentials || 'No API Key'))}
                                 </span>
                             </div>
                         </div>
                         <button
                             onClick={() => {
-                                setModalProvider(config?.provider || (config?.hasDeepseekKey && !config?.hasKey ? 'deepseek' : 'anthropic'));
+                                setModalProvider(config?.provider || (config?.hasDeepseekKey && !config?.hasAnthropicKey ? 'deepseek' : (config?.hasVertexConfig && !config?.hasAnthropicKey ? 'vertex' : 'anthropic')));
                                 setShowKeyModal(true);
                             }}
                             className="px-2 py-1 bg-card-secondary hover:bg-card-hover border border-border rounded-lg text-[10px] font-bold text-text-secondary transition-all"
@@ -777,7 +834,7 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                             <div className="flex items-center gap-2">
                                 <h1 className="text-sm font-black tracking-tight text-text-primary">Stigix AI Copilot</h1>
                                 <span className="hidden sm:inline px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                                    {selectedModel.startsWith('deepseek-') ? 'BYOK DeepSeek' : 'BYOK Claude'}
+                                    {selectedModel.startsWith('gemini-') ? 'GCP Vertex AI' : (selectedModel.startsWith('deepseek-') ? 'BYOK DeepSeek' : 'BYOK Claude')}
                                 </span>
                             </div>
                             <p className="text-[10px] text-text-muted font-bold truncate max-w-[140px] sm:max-w-none">Local SD-WAN & SASE Orchestrator</p>
@@ -1192,7 +1249,11 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                     </form>
                     <div className="flex items-center justify-between text-[10px] text-text-muted mt-2 px-1">
                         <span>
-                            {selectedModel.startsWith('deepseek-') ? 'DeepSeek API (BYOK) • Local Tool Execution • Zero Log Sharing' : 'Anthropic Claude API (BYOK) • Local Tool Execution • Zero Log Sharing'}
+                            {selectedModel.startsWith('gemini-')
+                                ? 'GCP Vertex AI Gemini • Local Tool Execution • Zero Log Sharing'
+                                : (selectedModel.startsWith('deepseek-')
+                                    ? 'DeepSeek API (BYOK) • Local Tool Execution • Zero Log Sharing'
+                                    : 'Anthropic Claude API (BYOK) • Local Tool Execution • Zero Log Sharing')}
                         </span>
                         <span>Shift + Enter for new line • Copy/Paste ready for debug</span>
                     </div>
@@ -1245,8 +1306,59 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                             >
                                 DeepSeek (V3 / R1)
                             </button>
+                            <button
+                                type="button"
+                                onClick={() => { setModalProvider('vertex'); setNewApiKey(''); }}
+                                className={`flex-1 py-1.5 text-xs font-black rounded-lg transition-all ${
+                                    modalProvider === 'vertex'
+                                        ? 'bg-emerald-600 text-white shadow-sm'
+                                        : 'text-text-muted hover:text-text-primary'
+                                }`}
+                            >
+                                GCP Vertex AI
+                            </button>
                         </div>
 
+                        {modalProvider === 'vertex' ? (
+                            <div className="space-y-3">
+                                <p className="text-xs text-text-secondary leading-relaxed">
+                                    Connect your GCP Vertex AI project for <strong>Gemini 3.8 Flash / 4 Neon / 4 Argon / 3.1 Pro</strong>. Paste your Mac <code className="bg-card-secondary px-1 py-0.5 rounded text-emerald-400 font-mono text-[10px]">application_default_credentials.json</code> (auto-refreshing OAuth2), Service Account JSON, or <code className="bg-card-secondary px-1 py-0.5 rounded text-emerald-400 font-mono text-[10px]">gcloud auth print-access-token</code>.
+                                </p>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <input
+                                        type="text"
+                                        value={modalVertexProjectId}
+                                        onChange={(e) => setModalVertexProjectId(e.target.value)}
+                                        placeholder="GCP Project ID"
+                                        className="w-full bg-card-secondary border border-border focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-mono text-text-primary focus:outline-none shadow-inner"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={modalVertexLocation}
+                                        onChange={(e) => setModalVertexLocation(e.target.value)}
+                                        placeholder="Location (global)"
+                                        className="w-full bg-card-secondary border border-border focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-mono text-text-primary focus:outline-none shadow-inner"
+                                    />
+                                </div>
+                                <textarea
+                                    rows={3}
+                                    value={modalVertexCredentials}
+                                    onChange={(e) => setModalVertexCredentials(e.target.value)}
+                                    placeholder={config?.hasVertexConfig ? 'Paste new gcloud ADC JSON or Bearer token to refresh...' : 'Paste gcloud ADC JSON, Service Account JSON, or Bearer token (ya29...)'}
+                                    className="w-full bg-card-secondary border border-border focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-mono text-text-primary focus:outline-none shadow-inner resize-none custom-scrollbar"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        navigator.clipboard?.writeText('gcloud auth application-default login && pbcopy < ~/.config/gcloud/application_default_credentials.json');
+                                        toast.success('Copied Mac gcloud ADC command to clipboard!');
+                                    }}
+                                    className="text-[11px] text-emerald-400 hover:underline font-bold"
+                                >
+                                    Copy Mac gcloud ADC command to clipboard
+                                </button>
+                            </div>
+                        ) : (
                         <div className="space-y-3">
                             <p className="text-xs text-text-secondary leading-relaxed">
                                 {modalProvider === 'deepseek' ? (
@@ -1295,6 +1407,7 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                                 )}
                             </div>
                         </div>
+                        )}
 
                         {/* Custom Guidelines Section */}
                         <div className="space-y-1.5 pt-2 border-t border-border">
@@ -1325,7 +1438,7 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                             <button
                                 type="button"
                                 onClick={handleTestKey}
-                                disabled={!newApiKey.trim() || isTestingKey}
+                                disabled={(modalProvider === 'vertex' ? (!modalVertexCredentials.trim() && !config?.hasVertexConfig) : !newApiKey.trim()) || isTestingKey}
                                 className="px-4 py-2 bg-card-secondary hover:bg-blue-600/10 border border-blue-500/30 text-blue-400 text-xs font-bold rounded-xl transition-all disabled:opacity-50 flex items-center gap-1.5"
                             >
                                 {isTestingKey && <Loader2 size={13} className="animate-spin" />}
@@ -1334,13 +1447,15 @@ export default function Copilot({ token, onOpenSettings, isDrawer = false, onClo
                             <button
                                 type="button"
                                 onClick={handleSaveKey}
-                                disabled={!newApiKey.trim() || isSavingKey}
+                                disabled={(modalProvider === 'vertex' ? (!modalVertexProjectId.trim() && !modalVertexCredentials.trim()) : !newApiKey.trim()) || isSavingKey}
                                 className={`px-5 py-2 text-white text-xs font-black rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50 flex items-center gap-1.5 ${
-                                    modalProvider === 'deepseek' ? 'bg-indigo-600 hover:bg-indigo-500' : 'bg-blue-600 hover:bg-blue-500'
+                                    modalProvider === 'vertex'
+                                        ? 'bg-emerald-600 hover:bg-emerald-500'
+                                        : (modalProvider === 'deepseek' ? 'bg-indigo-600 hover:bg-indigo-500' : 'bg-blue-600 hover:bg-blue-500')
                                 }`}
                             >
                                 {isSavingKey && <Loader2 size={13} className="animate-spin" />}
-                                <span>Save Key</span>
+                                <span>{modalProvider === 'vertex' ? 'Save Vertex Config' : 'Save Key'}</span>
                             </button>
                         </div>
                     </div>

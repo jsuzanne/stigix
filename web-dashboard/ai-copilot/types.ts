@@ -1,15 +1,19 @@
 /**
  * Stigix In-App AI Copilot — Type Definitions
- * Supports multi-provider LLMs: Anthropic (Claude) & DeepSeek (V3 / R1)
+ * Supports multi-provider LLMs: Anthropic (Claude), DeepSeek (V3 / R1), and GCP Vertex AI (Gemini)
  */
 
-export type AiProvider = 'anthropic' | 'deepseek';
+export type AiProvider = 'anthropic' | 'deepseek' | 'vertex';
+export type VertexAuthType = 'authorized_user' | 'service_account' | 'access_token';
 
 export interface AiConfig {
     enabled: boolean;
     provider?: AiProvider;
     apiKey: string; // Anthropic API key (sk-ant-...) or default key
     deepseekApiKey?: string; // DeepSeek API key (sk-...)
+    vertexProjectId?: string; // GCP Project ID for Vertex AI
+    vertexLocation?: string; // GCP Region / Location (default: 'global')
+    vertexCredentials?: string; // gcloud ADC JSON, Service Account JSON, or Bearer access token (ya29...)
     defaultModel: string;
     requireConfirmation: boolean;
     systemPromptCustom?: string;
@@ -26,6 +30,11 @@ export interface AiPublicConfig {
     keyMasked?: string;
     hasDeepseekKey?: boolean;
     maskedDeepseekKey?: string;
+    hasVertexConfig?: boolean;
+    vertexProjectId?: string;
+    vertexLocation?: string;
+    vertexAuthType?: VertexAuthType;
+    maskedVertexCredentials?: string;
     defaultModel: string;
     requireConfirmation: boolean;
     systemPromptCustom?: string;
@@ -68,6 +77,7 @@ export interface CopilotToolCall {
     error?: string;
     durationMs?: number;
     apiCalls?: ApiCallTrace[];
+    thoughtSignature?: string;
 }
 
 export interface CopilotSession {

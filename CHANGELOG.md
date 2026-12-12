@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-12
+
+### Added
+- **GCP Vertex AI (Gemini) Provider for Stigix AI Copilot & ChangeGuard AI (`web-dashboard/ai-copilot/`, `Settings.tsx`, `Copilot.tsx`)**:
+  - Added **GCP Vertex AI** as a 3rd native AI provider alongside Anthropic (Claude) and DeepSeek (V3 / R1), with zero external npm dependencies (native Node.js `crypto` + `fetch`).
+  - Added support for **Gemini 3.8 Flash** (`gemini-3.8-flash`), **Gemini 4 Neon** (`gemini-4-neon`), **Gemini 4 Argon** (`gemini-4-argon`), and **Gemini 3.1 Pro** (`gemini-3.1-pro-preview`) via Vertex AI's native `:streamGenerateContent?alt=sse` endpoint (`location: global` by default, or regional endpoints).
+  - Implemented multi-mode GCP credential auto-detection in `ai-manager.ts`:
+    - **`gcloud` ADC JSON (`authorized_user`)** from `gcloud auth application-default login` with automatic OAuth2 `refresh_token` renewal and `x-goog-user-project` billing/quota header.
+    - **Direct Bearer Access Token (`ya29...`)** from `gcloud auth print-access-token` for zero-persistent-secret corporate workflows.
+    - **Service Account JSON (`service_account`)** with native RS256 JWT signing.
+  - Preserved `thoughtSignature` across multi-turn function calling loops (94 Stigix Copilot tools sanitized for Gemini JSON Schema) and added ChangeGuard AI diff analysis support for Vertex AI.
+  - Added a **GCP Vertex AI (Gemini)** tab in **Settings → AI & Copilot** and in the in-app Copilot BYOK modal, including a one-click copyable Mac `gcloud` ADC command and live **Test Connection** validation.
+
 ## [3.2.33] - 2026-11-24
 
 ### Fixed & Aligned

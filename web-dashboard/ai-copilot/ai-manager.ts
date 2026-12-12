@@ -1,7 +1,7 @@
 /**
  * Stigix In-App AI Copilot — Core AI Manager
- * Multi-Provider BYOK Engine: Anthropic Messages API & DeepSeek API (V3 / R1)
- * Handles BYOK key storage, tool dispatching, and streaming SSE responses.
+ * Multi-Provider BYOK Engine: Anthropic Messages API, DeepSeek API (V3 / R1), & GCP Vertex AI (Gemini)
+ * Handles BYOK key/credential storage, tool dispatching, and streaming SSE responses.
  */
 
 import fs from 'fs';
@@ -11,6 +11,7 @@ import {
     AiConfig,
     AiPublicConfig,
     AiProvider,
+    VertexAuthType,
     ApiCallTrace,
     CopilotSession,
     CopilotMessage,
@@ -27,12 +28,20 @@ export const AVAILABLE_MODELS = [
     { id: 'claude-opus-4-5-20251101', provider: 'anthropic' as AiProvider, name: 'Claude Opus 4.5', description: 'High-capability model for complex multi-step diagnostics' },
     // DeepSeek
     { id: 'deepseek-chat', provider: 'deepseek' as AiProvider, name: 'DeepSeek-V3 (Chat)', description: 'High performance general LLM with full tool calling support' },
-    { id: 'deepseek-reasoner', provider: 'deepseek' as AiProvider, name: 'DeepSeek-R1 (Reasoner)', description: 'Reasoning model with chain-of-thought and deep diagnostics' }
+    { id: 'deepseek-reasoner', provider: 'deepseek' as AiProvider, name: 'DeepSeek-R1 (Reasoner)', description: 'Reasoning model with chain-of-thought and deep diagnostics' },
+    // GCP Vertex AI (Gemini)
+    { id: 'gemini-3.8-flash', provider: 'vertex' as AiProvider, name: 'Gemini 3.8 Flash (Vertex AI)', description: 'Fast agentic model with deterministic tool calling on GCP Vertex AI' },
+    { id: 'gemini-4-neon', provider: 'vertex' as AiProvider, name: 'Gemini 4 Neon (Vertex AI)', description: 'Balanced next-gen Gemini 4 reasoning and speed on GCP Vertex AI' },
+    { id: 'gemini-4-argon', provider: 'vertex' as AiProvider, name: 'Gemini 4 Argon (Vertex AI)', description: 'High-capability Gemini 4 model with 1M unified context window' },
+    { id: 'gemini-3.1-pro-preview', provider: 'vertex' as AiProvider, name: 'Gemini 3.1 Pro (Vertex AI)', description: 'Advanced Pro reasoning model on GCP Vertex AI' }
 ];
 
 export function normalizeModelId(modelId?: string): string {
     if (!modelId) return 'claude-sonnet-4-5-20250929';
     if (modelId === 'deepseek-chat' || modelId === 'deepseek-reasoner') {
+        return modelId;
+    }
+    if (modelId.startsWith('gemini-')) {
         return modelId;
     }
     if (modelId.includes('3-5-sonnet') || modelId.includes('3-7-sonnet')) {
@@ -54,6 +63,7 @@ export class AiManager {
     private sessions: Map<string, CopilotSession> = new Map();
     private projectRoot: string;
     private executionContext: ToolExecutionContext = {};
+    private vertexTokenCache: { credHash: string; token: string; expiresAt: number } | null = null;
 
     constructor(configDirOrProjectRoot: string) {
         this.projectRoot = configDirOrProjectRoot;
@@ -80,14 +90,25 @@ export class AiManager {
     private loadConfig(): AiConfig {
         const envAnthropicKey = process.env.ANTHROPIC_API_KEY || '';
         const envDeepseekKey = process.env.DEEPSEEK_API_KEY || '';
-        const defaultProvider: AiProvider = (envDeepseekKey && !envAnthropicKey) ? 'deepseek' : 'anthropic';
+        const envVertexProject = process.env.VERTEX_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '';
+        const envVertexLocation = process.env.VERTEX_LOCATION || process.env.GOOGLE_CLOUD_LOCATION || 'global';
+        const envVertexCreds = process.env.VERTEX_CREDENTIALS_JSON || '';
+
+        let defaultProvider: AiProvider = 'anthropic';
+        if (envDeepseekKey && !envAnthropicKey) defaultProvider = 'deepseek';
+        else if (envVertexProject && envVertexCreds && !envAnthropicKey && !envDeepseekKey) defaultProvider = 'vertex';
 
         const defaultCfg: AiConfig = {
             enabled: true,
             provider: defaultProvider,
             apiKey: envAnthropicKey,
             deepseekApiKey: envDeepseekKey,
-            defaultModel: defaultProvider === 'deepseek' ? 'deepseek-chat' : 'claude-sonnet-4-5-20250929',
+            vertexProjectId: envVertexProject,
+            vertexLocation: envVertexLocation,
+            vertexCredentials: envVertexCreds,
+            defaultModel: defaultProvider === 'deepseek'
+                ? 'deepseek-chat'
+                : (defaultProvider === 'vertex' ? 'gemini-3.8-flash' : 'claude-sonnet-4-5-20250929'),
             requireConfirmation: true,
             maxTokensPerRequest: 8192
         };
@@ -100,6 +121,9 @@ export class AiManager {
                     ...saved,
                     apiKey: saved.apiKey || envAnthropicKey,
                     deepseekApiKey: saved.deepseekApiKey || envDeepseekKey,
+                    vertexProjectId: saved.vertexProjectId || envVertexProject,
+                    vertexLocation: saved.vertexLocation || envVertexLocation || 'global',
+                    vertexCredentials: saved.vertexCredentials || envVertexCreds,
                     provider: saved.provider || (saved.deepseekApiKey && !saved.apiKey ? 'deepseek' : defaultCfg.provider),
                     defaultModel: normalizeModelId(saved.defaultModel || defaultCfg.defaultModel)
                 };
@@ -131,10 +155,37 @@ export class AiManager {
             }
         }
 
+        if (patch.vertexCredentials !== undefined) {
+            updated.vertexCredentials = String(patch.vertexCredentials || '').trim();
+            // Clear cached access token whenever credentials change
+            this.vertexTokenCache = null;
+            // Auto-populate project ID from JSON credentials if not explicitly set
+            if (updated.vertexCredentials && !updated.vertexProjectId) {
+                try {
+                    const parsed = this.detectVertexCredentials(updated.vertexCredentials);
+                    if (parsed.projectId) {
+                        updated.vertexProjectId = parsed.projectId;
+                    }
+                } catch {}
+            }
+            if (updated.vertexCredentials && !patch.provider && !patch.apiKey && !patch.deepseekApiKey) {
+                updated.provider = 'vertex';
+            }
+        }
+
+        if (patch.vertexProjectId !== undefined) {
+            updated.vertexProjectId = String(patch.vertexProjectId || '').trim();
+        }
+        if (patch.vertexLocation !== undefined) {
+            updated.vertexLocation = String(patch.vertexLocation || '').trim() || 'global';
+        }
+
         if (patch.defaultModel) {
             updated.defaultModel = normalizeModelId(patch.defaultModel);
             if (updated.defaultModel.startsWith('deepseek-') && !patch.provider) {
                 updated.provider = 'deepseek';
+            } else if (updated.defaultModel.startsWith('gemini-') && !patch.provider) {
+                updated.provider = 'vertex';
             } else if (updated.defaultModel.startsWith('claude-') && !patch.provider) {
                 updated.provider = 'anthropic';
             }
@@ -158,6 +209,9 @@ export class AiManager {
     public getPublicConfig(): AiPublicConfig {
         const anthropicKey = (this.config.apiKey || '').trim();
         const deepseekKey = (this.config.deepseekApiKey || '').trim();
+        const vertexCreds = (this.config.vertexCredentials || '').trim();
+        const vertexProjectId = (this.config.vertexProjectId || '').trim();
+        const vertexLocation = (this.config.vertexLocation || 'global').trim() || 'global';
 
         const maskKey = (key: string) => {
             if (key.length > 10) {
@@ -167,6 +221,24 @@ export class AiManager {
             }
             return '';
         };
+
+        let vertexAuthType: VertexAuthType | undefined;
+        let maskedVertexCredentials = '';
+        if (vertexCreds) {
+            try {
+                const detected = this.detectVertexCredentials(vertexCreds);
+                vertexAuthType = detected.authType;
+                if (detected.authType === 'authorized_user') {
+                    maskedVertexCredentials = `gcloud ADC (${detected.projectId || vertexProjectId || 'user OAuth'})`;
+                } else if (detected.authType === 'service_account') {
+                    maskedVertexCredentials = `Service Account (${detected.clientEmail || 'configured'})`;
+                } else {
+                    maskedVertexCredentials = `Access Token (${maskKey(vertexCreds)})`;
+                }
+            } catch {
+                maskedVertexCredentials = 'Invalid credentials format';
+            }
+        }
 
         const envVal = (
             process.env.ENABLE_AI_COPILOT ||
@@ -180,22 +252,242 @@ export class AiManager {
         const featureEnabled = envVal === 'true' || envVal === '1' || envVal === 'yes' || envVal === 'on';
         const hasAnthropic = Boolean(anthropicKey && anthropicKey.length > 5);
         const hasDeepseek = Boolean(deepseekKey && deepseekKey.length > 5);
+        const hasVertex = Boolean(vertexProjectId && vertexCreds && vertexAuthType);
 
         return {
             enabled: this.config.enabled !== false,
             featureEnabled,
-            provider: this.config.provider || (hasDeepseek && !hasAnthropic ? 'deepseek' : 'anthropic'),
-            hasKey: hasAnthropic || hasDeepseek,
+            provider: this.config.provider || (hasDeepseek && !hasAnthropic ? 'deepseek' : (hasVertex && !hasAnthropic ? 'vertex' : 'anthropic')),
+            hasKey: hasAnthropic || hasDeepseek || hasVertex,
             hasAnthropicKey: hasAnthropic,
             maskedKey: maskKey(anthropicKey),
             keyMasked: maskKey(anthropicKey),
             hasDeepseekKey: hasDeepseek,
             maskedDeepseekKey: maskKey(deepseekKey),
+            hasVertexConfig: hasVertex,
+            vertexProjectId,
+            vertexLocation,
+            vertexAuthType,
+            maskedVertexCredentials,
             defaultModel: normalizeModelId(this.config.defaultModel),
             requireConfirmation: this.config.requireConfirmation !== false,
             systemPromptCustom: this.config.systemPromptCustom || '',
             models: AVAILABLE_MODELS
         };
+    }
+
+    /**
+     * Parses and classifies GCP Vertex AI credentials:
+     * - gcloud ADC JSON (`type: "authorized_user"`) from `gcloud auth application-default login`
+     * - Service Account JSON (`type: "service_account"`)
+     * - Direct Bearer Access Token (`ya29...`) from `gcloud auth print-access-token`
+     */
+    private detectVertexCredentials(raw: string): {
+        authType: VertexAuthType;
+        parsed?: any;
+        token?: string;
+        projectId?: string;
+        clientEmail?: string;
+    } {
+        const trimmed = (raw || '').trim();
+        if (!trimmed) {
+            throw new Error('GCP Vertex AI credentials are required.');
+        }
+
+        if (trimmed.startsWith('{')) {
+            let parsed: any;
+            try {
+                parsed = JSON.parse(trimmed);
+            } catch {
+                throw new Error('Invalid JSON in GCP credentials. Paste the full contents of application_default_credentials.json or a Service Account JSON key.');
+            }
+
+            if (parsed.type === 'authorized_user') {
+                if (!parsed.client_id || !parsed.client_secret || !parsed.refresh_token) {
+                    throw new Error('Incomplete gcloud ADC JSON: missing client_id, client_secret, or refresh_token.');
+                }
+                return {
+                    authType: 'authorized_user',
+                    parsed,
+                    projectId: parsed.quota_project_id || undefined
+                };
+            }
+
+            if (parsed.type === 'service_account') {
+                if (!parsed.client_email || !parsed.private_key) {
+                    throw new Error('Incomplete Service Account JSON: missing client_email or private_key.');
+                }
+                return {
+                    authType: 'service_account',
+                    parsed,
+                    projectId: parsed.project_id || undefined,
+                    clientEmail: parsed.client_email
+                };
+            }
+
+            throw new Error(`Unsupported GCP credential type "${parsed.type || 'unknown'}". Expected "authorized_user" (gcloud ADC) or "service_account".`);
+        }
+
+        // Raw bearer access token (e.g. `gcloud auth print-access-token`)
+        const cleanToken = trimmed.replace(/^Bearer\s+/i, '').trim();
+        if (cleanToken.length < 20 || /\s/.test(cleanToken)) {
+            throw new Error('Invalid GCP access token format. Paste either gcloud ADC JSON or the output of `gcloud auth print-access-token`.');
+        }
+        return {
+            authType: 'access_token',
+            token: cleanToken
+        };
+    }
+
+    /**
+     * Obtains a valid GCP OAuth2 Bearer access token using native Node.js crypto & fetch (zero npm dependencies).
+     */
+    private async getVertexAccessToken(overrideCredentials?: string): Promise<{ token: string; authType: VertexAuthType }> {
+        const raw = (overrideCredentials !== undefined ? overrideCredentials : (this.config.vertexCredentials || '')).trim();
+        const detected = this.detectVertexCredentials(raw);
+
+        if (detected.authType === 'access_token' && detected.token) {
+            return { token: detected.token, authType: 'access_token' };
+        }
+
+        const credHash = crypto.createHash('sha256').update(raw).digest('hex');
+        if (this.vertexTokenCache && this.vertexTokenCache.credHash === credHash && Date.now() < this.vertexTokenCache.expiresAt) {
+            return { token: this.vertexTokenCache.token, authType: detected.authType };
+        }
+
+        if (detected.authType === 'authorized_user') {
+            const p = detected.parsed;
+            const body = new URLSearchParams({
+                grant_type: 'refresh_token',
+                client_id: p.client_id,
+                client_secret: p.client_secret,
+                refresh_token: p.refresh_token
+            });
+
+            const res = await fetch('https://oauth2.googleapis.com/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: body.toString()
+            });
+
+            const data: any = await res.json().catch(() => ({}));
+            if (!res.ok || !data.access_token) {
+                const errCode = data.error || '';
+                const errDesc = data.error_description || data.error_subtype || '';
+                if (errCode === 'invalid_grant' || /reauth|rapt/i.test(errDesc)) {
+                    throw new Error('GCP OAuth session expired (reauth required). Run `gcloud auth application-default login` on your Mac and update credentials in Settings → AI & Copilot.');
+                }
+                throw new Error(`GCP OAuth token refresh failed (${res.status}): ${errDesc || errCode || 'Unknown error'}`);
+            }
+
+            const expiresInSec = Number(data.expires_in) || 3600;
+            this.vertexTokenCache = {
+                credHash,
+                token: data.access_token,
+                expiresAt: Date.now() + Math.max(60, expiresInSec - 300) * 1000
+            };
+            return { token: data.access_token, authType: 'authorized_user' };
+        }
+
+        // Service Account JWT RS256 exchange
+        const sa = detected.parsed;
+        const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token';
+        const now = Math.floor(Date.now() / 1000);
+        const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+        const payload = Buffer.from(JSON.stringify({
+            iss: sa.client_email,
+            scope: 'https://www.googleapis.com/auth/cloud-platform',
+            aud: tokenUri,
+            iat: now,
+            exp: now + 3600
+        })).toString('base64url');
+
+        const signingInput = `${header}.${payload}`;
+        const signature = crypto
+            .createSign('RSA-SHA256')
+            .update(signingInput)
+            .sign(sa.private_key, 'base64url');
+        const assertion = `${signingInput}.${signature}`;
+
+        const res = await fetch(tokenUri, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+                grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                assertion
+            }).toString()
+        });
+
+        const data: any = await res.json().catch(() => ({}));
+        if (!res.ok || !data.access_token) {
+            throw new Error(`GCP Service Account token exchange failed (${res.status}): ${data.error_description || data.error || 'Unknown error'}`);
+        }
+
+        const expiresInSec = Number(data.expires_in) || 3600;
+        this.vertexTokenCache = {
+            credHash,
+            token: data.access_token,
+            expiresAt: Date.now() + Math.max(60, expiresInSec - 300) * 1000
+        };
+        return { token: data.access_token, authType: 'service_account' };
+    }
+
+    private getVertexEndpointUrl(
+        projectId: string,
+        location: string,
+        model: string,
+        method: 'generateContent' | 'streamGenerateContent'
+    ): string {
+        const loc = (location || 'global').trim() || 'global';
+        const host = loc === 'global' ? 'aiplatform.googleapis.com' : `${loc}-aiplatform.googleapis.com`;
+        const query = method === 'streamGenerateContent' ? '?alt=sse' : '';
+        return `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(loc)}/publishers/google/models/${encodeURIComponent(model)}:${method}${query}`;
+    }
+
+    private buildVertexHeaders(token: string, projectId: string, authType: VertexAuthType): Record<string, string> {
+        const headers: Record<string, string> = {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json'
+        };
+        // gcloud user ADC credentials require x-goog-user-project for Vertex AI quota & billing
+        if (authType === 'authorized_user' || authType === 'access_token') {
+            headers['x-goog-user-project'] = projectId;
+        }
+        return headers;
+    }
+
+    /**
+     * Sanitizes JSON Schema for Vertex AI Gemini functionDeclarations.
+     */
+    private sanitizeGeminiSchema(schema: any): any {
+        if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
+        if (Array.isArray(schema)) {
+            return schema.map(item => this.sanitizeGeminiSchema(item));
+        }
+
+        const cleaned: Record<string, any> = {};
+        for (const [k, v] of Object.entries(schema)) {
+            if (k === '$schema' || k === 'additionalProperties' || k === 'default' || k === '$defs' || k === 'definitions') {
+                continue;
+            }
+            if (k === 'properties' && v && typeof v === 'object') {
+                const props: Record<string, any> = {};
+                for (const [pk, pv] of Object.entries(v as Record<string, any>)) {
+                    props[pk] = this.sanitizeGeminiSchema(pv);
+                }
+                cleaned.properties = props;
+            } else if (k === 'items' && v && typeof v === 'object') {
+                cleaned.items = this.sanitizeGeminiSchema(v);
+            } else if (k === 'type' && Array.isArray(v)) {
+                cleaned.type = v.find((t: string) => t !== 'null') || 'string';
+            } else {
+                cleaned[k] = v;
+            }
+        }
+        if (!cleaned.type && cleaned.properties) {
+            cleaned.type = 'object';
+        }
+        return cleaned;
     }
 
     private loadSessions(): void {
@@ -258,12 +550,77 @@ export class AiManager {
     }
 
     /**
-     * Validates an API Key against Anthropic or DeepSeek.
+     * Validates an API Key or GCP Vertex AI credentials against Anthropic, DeepSeek, or GCP Vertex AI.
      */
     public async testApiKey(
         apiKey: string,
-        providerHint?: 'anthropic' | 'deepseek'
-    ): Promise<{ valid: boolean; provider?: 'anthropic' | 'deepseek'; error?: string; models?: string[] }> {
+        providerHint?: AiProvider,
+        vertexOpts?: { projectId?: string; location?: string; credentials?: string; model?: string }
+    ): Promise<{ valid: boolean; provider?: AiProvider; authType?: VertexAuthType; error?: string; models?: string[] }> {
+        if (providerHint === 'vertex') {
+            const rawCreds = (vertexOpts?.credentials || apiKey || this.config.vertexCredentials || '').trim();
+            let projectId = (vertexOpts?.projectId || this.config.vertexProjectId || '').trim();
+            const location = (vertexOpts?.location || this.config.vertexLocation || 'global').trim() || 'global';
+            const testModel = (vertexOpts?.model && vertexOpts.model.startsWith('gemini-'))
+                ? vertexOpts.model
+                : (this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash');
+
+            if (!rawCreds) {
+                return { valid: false, provider: 'vertex', error: 'GCP credentials (gcloud ADC JSON, Service Account JSON, or Access Token) are required.' };
+            }
+
+            let detected;
+            try {
+                detected = this.detectVertexCredentials(rawCreds);
+                if (!projectId && detected.projectId) {
+                    projectId = detected.projectId;
+                }
+            } catch (e: any) {
+                return { valid: false, provider: 'vertex', error: e?.message || 'Invalid GCP credentials format.' };
+            }
+
+            if (!projectId) {
+                return { valid: false, provider: 'vertex', error: 'GCP Project ID is required.' };
+            }
+
+            try {
+                const { token, authType } = await this.getVertexAccessToken(rawCreds);
+                const url = this.getVertexEndpointUrl(projectId, location, testModel, 'generateContent');
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers: this.buildVertexHeaders(token, projectId, authType),
+                    body: JSON.stringify({
+                        contents: [{ role: 'user', parts: [{ text: 'Ping' }] }],
+                        generationConfig: { maxOutputTokens: 16 }
+                    })
+                });
+
+                if (res.ok) {
+                    return {
+                        valid: true,
+                        provider: 'vertex',
+                        authType,
+                        models: AVAILABLE_MODELS.filter(m => m.provider === 'vertex').map(m => m.id)
+                    };
+                }
+
+                const errData: any = await res.json().catch(() => ({}));
+                const errMsg = errData?.error?.message || `HTTP ${res.status}: Vertex AI validation failed`;
+                if (res.status === 401) {
+                    return { valid: false, provider: 'vertex', authType, error: `Authentication failed (401): ${errMsg}` };
+                }
+                if (res.status === 403) {
+                    return { valid: false, provider: 'vertex', authType, error: `Permission denied (403): Ensure Vertex AI API is enabled and your account has roles/aiplatform.user on project "${projectId}". (${errMsg})` };
+                }
+                if (res.status === 404) {
+                    return { valid: false, provider: 'vertex', authType, error: `Model "${testModel}" not found in location "${location}" on project "${projectId}". Try location "global". (${errMsg})` };
+                }
+                return { valid: false, provider: 'vertex', authType, error: errMsg };
+            } catch (e: any) {
+                return { valid: false, provider: 'vertex', error: e?.message || `Vertex AI connection failed: ${e}` };
+            }
+        }
+
         const key = (apiKey || '').trim();
         if (!key) {
             return { valid: false, error: 'API key is required' };
@@ -589,6 +946,78 @@ YOUR ROLE & MANDATORY RELIABILITY RULES:
     }
 
     /**
+     * Reconstructs multi-turn Vertex AI Gemini contents including historical functionCall and functionResponse parts.
+     * Preserves thoughtSignature on functionCall parts (with Gemini 3+/4 validator fallback for legacy turns).
+     */
+    private buildVertexContents(session: CopilotSession): any[] {
+        const recent = session.messages.slice(-16);
+        const contents: Array<{ role: 'user' | 'model'; parts: any[] }> = [];
+
+        for (const m of recent) {
+            if (m.role === 'user') {
+                const text = (m.content || '').trim() || '...';
+                contents.push({ role: 'user', parts: [{ text }] });
+            } else if (m.role === 'assistant') {
+                const cleanText = this.stripReasoningAndDsml(m.content);
+                const validTools = (m.toolCalls || []).filter(tc => Boolean(tc && (tc.tool || tc.name)));
+
+                if (validTools.length > 0) {
+                    const fcParts = validTools.map(tc => ({
+                        functionCall: {
+                            name: tc.tool || tc.name,
+                            args: (tc.input && typeof tc.input === 'object') ? tc.input : {}
+                        },
+                        thoughtSignature: tc.thoughtSignature || 'skip_thought_signature_validator'
+                    }));
+
+                    const frParts = validTools.map(tc => {
+                        const rawOut = tc.output !== undefined
+                            ? tc.output
+                            : (tc.error ? { error: tc.error } : { status: tc.status || 'completed' });
+                        const truncatedStr = this.truncateHistoricalToolOutput(rawOut, tc.apiCalls);
+                        let responseObj: any;
+                        try {
+                            const parsed = JSON.parse(truncatedStr);
+                            responseObj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+                                ? parsed
+                                : { result: parsed };
+                        } catch {
+                            responseObj = { result: truncatedStr };
+                        }
+                        return {
+                            functionResponse: {
+                                name: tc.tool || tc.name,
+                                response: responseObj
+                            }
+                        };
+                    });
+
+                    contents.push({ role: 'model', parts: fcParts });
+                    contents.push({ role: 'user', parts: frParts });
+                    if (cleanText) {
+                        contents.push({ role: 'model', parts: [{ text: cleanText }] });
+                    }
+                } else if (cleanText) {
+                    contents.push({ role: 'model', parts: [{ text: cleanText }] });
+                }
+            }
+        }
+
+        // Ensure first message is 'user' and merge consecutive same-role text parts
+        const normalized: Array<{ role: 'user' | 'model'; parts: any[] }> = [];
+        for (const msg of contents) {
+            if (normalized.length === 0 && msg.role !== 'user') continue;
+            const prev = normalized[normalized.length - 1];
+            if (prev && prev.role === msg.role) {
+                prev.parts = [...prev.parts, ...msg.parts];
+            } else {
+                normalized.push(msg);
+            }
+        }
+        return normalized;
+    }
+
+    /**
      * Zero-Tool-Call Anti-Hallucination Guardrail:
      * Detects when the model attempts to answer an operational query, mutation request,
      * or status verification without invoking any tool on the current turn.
@@ -646,36 +1075,69 @@ YOUR ROLE & MANDATORY RELIABILITY RULES:
 
         const hasAnthropicKey = Boolean(this.config.apiKey && this.config.apiKey.startsWith('sk-ant-'));
         const hasDeepseekKey = Boolean(this.config.deepseekApiKey || (this.config.apiKey && !this.config.apiKey.startsWith('sk-ant-')));
+        const hasVertexConfig = Boolean((this.config.vertexProjectId || '').trim() && (this.config.vertexCredentials || '').trim());
 
-        // Smart Provider & Model Reconciliation:
-        // 1. If session was set to Claude but user ONLY has a DeepSeek key, auto-switch to DeepSeek!
-        if (model.startsWith('claude-') && !hasAnthropicKey && hasDeepseekKey) {
-            model = this.config.defaultModel?.startsWith('deepseek-') ? this.config.defaultModel : 'deepseek-chat';
-        }
-        // 2. If session was set to DeepSeek but user ONLY has an Anthropic key, auto-switch to Claude!
-        else if (model.startsWith('deepseek-') && !hasDeepseekKey && hasAnthropicKey) {
-            model = this.config.defaultModel?.startsWith('claude-') ? this.config.defaultModel : 'claude-sonnet-4-5-20250929';
+        // Smart Provider & Model Reconciliation when session model doesn't match any configured provider
+        if (model.startsWith('claude-') && !hasAnthropicKey) {
+            if (this.config.provider === 'vertex' && hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            } else if (hasDeepseekKey) {
+                model = this.config.defaultModel?.startsWith('deepseek-') ? this.config.defaultModel : 'deepseek-chat';
+            } else if (hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            }
+        } else if (model.startsWith('deepseek-') && !hasDeepseekKey) {
+            if (this.config.provider === 'vertex' && hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            } else if (hasAnthropicKey) {
+                model = this.config.defaultModel?.startsWith('claude-') ? this.config.defaultModel : 'claude-sonnet-4-5-20250929';
+            } else if (hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            }
+        } else if (model.startsWith('gemini-') && !hasVertexConfig) {
+            if (hasAnthropicKey) {
+                model = this.config.defaultModel?.startsWith('claude-') ? this.config.defaultModel : 'claude-sonnet-4-5-20250929';
+            } else if (hasDeepseekKey) {
+                model = this.config.defaultModel?.startsWith('deepseek-') ? this.config.defaultModel : 'deepseek-chat';
+            }
         }
 
         session.model = model;
         session.updatedAt = Date.now();
 
-        // Determine active provider & API key
+        // Determine active provider & credentials
         const isDeepSeek = model.startsWith('deepseek-');
-        const activeProvider: AiProvider = isDeepSeek ? 'deepseek' : 'anthropic';
+        const isVertex = model.startsWith('gemini-');
+        const activeProvider: AiProvider = isVertex ? 'vertex' : (isDeepSeek ? 'deepseek' : 'anthropic');
+
+        if (activeProvider === 'vertex') {
+            if (!hasVertexConfig) {
+                sendEvent('error', {
+                    type: 'error',
+                    error: 'GCP Vertex AI is not configured. Please set your Project ID and credentials in Settings ➔ AI & Copilot.',
+                    message: 'GCP Vertex AI is not configured. Please set your Project ID and credentials in Settings ➔ AI & Copilot.'
+                });
+                return;
+            }
+        } else {
+            const activeApiKeyCheck = isDeepSeek
+                ? (this.config.deepseekApiKey || (this.config.apiKey?.startsWith('sk-ant-') ? '' : this.config.apiKey))
+                : (this.config.apiKey?.startsWith('sk-ant-') ? this.config.apiKey : '');
+
+            if (!activeApiKeyCheck) {
+                const providerName = isDeepSeek ? 'DeepSeek' : 'Anthropic';
+                sendEvent('error', {
+                    type: 'error',
+                    error: `No ${providerName} API key configured. Please configure your key in Settings ➔ AI & Copilot.`,
+                    message: `No ${providerName} API key configured. Please configure your key in Settings ➔ AI & Copilot.`
+                });
+                return;
+            }
+        }
+
         const activeApiKey = isDeepSeek
             ? (this.config.deepseekApiKey || (this.config.apiKey?.startsWith('sk-ant-') ? '' : this.config.apiKey))
             : (this.config.apiKey?.startsWith('sk-ant-') ? this.config.apiKey : '');
-
-        if (!activeApiKey) {
-            const providerName = isDeepSeek ? 'DeepSeek' : 'Anthropic';
-            sendEvent('error', {
-                type: 'error',
-                error: `No ${providerName} API key configured. Please configure your key in Settings ➔ AI & Copilot.`,
-                message: `No ${providerName} API key configured. Please configure your key in Settings ➔ AI & Copilot.`
-            });
-            return;
-        }
 
         // If first user message, update session title
         if (session.messages.length === 0) {
@@ -703,7 +1165,9 @@ YOUR ROLE & MANDATORY RELIABILITY RULES:
         };
 
         const turnStart = Date.now();
-        if (activeProvider === 'deepseek') {
+        if (activeProvider === 'vertex') {
+            await this.streamVertexChat(model, systemPrompt, session, userPrompt, assistantMsg, sendEvent, isAborted);
+        } else if (activeProvider === 'deepseek') {
             await this.streamDeepSeekChat(model, activeApiKey, systemPrompt, session, userPrompt, assistantMsg, sendEvent, isAborted);
         } else {
             await this.streamAnthropicChat(model, activeApiKey, systemPrompt, session, userPrompt, assistantMsg, sendEvent, isAborted);
@@ -723,6 +1187,308 @@ YOUR ROLE & MANDATORY RELIABILITY RULES:
             usage: assistantMsg.usage,
             guardrailTriggered: assistantMsg.guardrailTriggered
         });
+    }
+
+    /**
+     * GCP Vertex AI (Gemini) execution loop via native :streamGenerateContent?alt=sse.
+     * Supports multi-turn function calling with thoughtSignature preservation for Gemini 3.1 / 3.8 / 4.
+     */
+    private async streamVertexChat(
+        model: string,
+        systemPrompt: string,
+        session: CopilotSession,
+        userPrompt: string,
+        assistantMsg: CopilotMessage,
+        sendEvent: (event: string, data: any) => void,
+        isAborted?: () => boolean
+    ): Promise<void> {
+        const projectId = (this.config.vertexProjectId || '').trim();
+        const location = (this.config.vertexLocation || 'global').trim() || 'global';
+        const vertexContents: any[] = this.buildVertexContents(session);
+
+        const vertexTools = [{
+            functionDeclarations: COPILOT_TOOLS.map(t => ({
+                name: t.name,
+                description: t.description,
+                parameters: this.sanitizeGeminiSchema(t.input_schema)
+            }))
+        }];
+
+        let continueLoop = true;
+        let loopCount = 0;
+        let forceRequiredToolChoice = false;
+        let guardrailRetried = false;
+        const MAX_TOOL_LOOPS = 20;
+
+        while (continueLoop && loopCount < MAX_TOOL_LOOPS) {
+            if (isAborted?.()) {
+                console.log('[AI-COPILOT] Vertex AI chat stream aborted by client');
+                break;
+            }
+            loopCount++;
+            continueLoop = false;
+
+            try {
+                const { token, authType } = await this.getVertexAccessToken();
+                const url = this.getVertexEndpointUrl(projectId, location, model, 'streamGenerateContent');
+
+                const payload: any = {
+                    systemInstruction: {
+                        parts: [{ text: systemPrompt }]
+                    },
+                    contents: vertexContents,
+                    tools: vertexTools,
+                    toolConfig: {
+                        functionCallingConfig: {
+                            mode: forceRequiredToolChoice ? 'ANY' : 'AUTO'
+                        }
+                    },
+                    generationConfig: {
+                        maxOutputTokens: this.config.maxTokensPerRequest || 8192
+                    }
+                };
+                forceRequiredToolChoice = false;
+
+                let response: Response | null = null;
+                let lastFetchErr: any = null;
+
+                for (let attempt = 1; attempt <= 3; attempt++) {
+                    try {
+                        response = await fetch(url, {
+                            method: 'POST',
+                            headers: this.buildVertexHeaders(token, projectId, authType),
+                            body: JSON.stringify(payload)
+                        });
+
+                        if (response.ok) break;
+
+                        // If 401, invalidate cached token and retry once with fresh token
+                        if (response.status === 401 && attempt === 1 && authType !== 'access_token') {
+                            this.vertexTokenCache = null;
+                            continue;
+                        }
+
+                        if ([429, 500, 502, 503, 504].includes(response.status) && attempt < 3) {
+                            await new Promise(r => setTimeout(r, attempt * 1000));
+                            continue;
+                        }
+                        break;
+                    } catch (netErr: any) {
+                        lastFetchErr = netErr;
+                        if (attempt < 3) {
+                            await new Promise(r => setTimeout(r, attempt * 1000));
+                            continue;
+                        }
+                    }
+                }
+
+                if (!response) {
+                    throw lastFetchErr || new Error('Failed to reach GCP Vertex AI API after 3 attempts');
+                }
+
+                if (!response.ok) {
+                    const errBody: any = await response.json().catch(() => ({}));
+                    const rawMsg = errBody?.error?.message || `Vertex AI API error (HTTP ${response.status})`;
+                    const errMsg = response.status === 401
+                        ? `GCP authentication failed (401). Your token or gcloud session may have expired — refresh credentials in Settings ➔ AI & Copilot. (${rawMsg})`
+                        : rawMsg;
+                    sendEvent('error', { type: 'error', error: errMsg, message: errMsg });
+                    assistantMsg.content += `\n\n⚠️ **Error:** ${errMsg}`;
+                    break;
+                }
+
+                if (!response.body) {
+                    throw new Error('Empty stream body from GCP Vertex AI API');
+                }
+
+                // Parse Vertex AI SSE stream (?alt=sse)
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let sseBuffer = '';
+
+                let turnText = '';
+                const rawModelParts: any[] = [];
+                const collectedFunctionCalls: Array<{
+                    id: string;
+                    name: string;
+                    args: Record<string, any>;
+                    thoughtSignature?: string;
+                }> = [];
+
+                let loopPromptTokens = 0;
+                let loopOutputTokens = 0;
+                let loopTotalTokens = 0;
+
+                // Buffer text on first turn until we know whether guardrail will force a tool retry
+                const deferTextForGuardrail = !guardrailRetried && (assistantMsg.toolCalls?.length || 0) === 0;
+
+                const processSseChunk = (jsonStr: string) => {
+                    if (!jsonStr || jsonStr === '[DONE]') return;
+                    let chunk: any;
+                    try {
+                        chunk = JSON.parse(jsonStr);
+                    } catch {
+                        return;
+                    }
+
+                    if (chunk.usageMetadata) {
+                        loopPromptTokens = chunk.usageMetadata.promptTokenCount || loopPromptTokens;
+                        loopOutputTokens = chunk.usageMetadata.candidatesTokenCount || loopOutputTokens;
+                        loopTotalTokens = chunk.usageMetadata.totalTokenCount || (loopPromptTokens + loopOutputTokens);
+                    }
+
+                    const parts = chunk.candidates?.[0]?.content?.parts || [];
+                    for (const part of parts) {
+                        if (!part || typeof part !== 'object') continue;
+                        rawModelParts.push(part);
+
+                        if (part.thought === true && typeof part.text === 'string') {
+                            assistantMsg.reasoning = (assistantMsg.reasoning || '') + part.text;
+                            continue;
+                        }
+
+                        if (typeof part.text === 'string' && part.text.length > 0) {
+                            turnText += part.text;
+                            if (!deferTextForGuardrail) {
+                                assistantMsg.content += part.text;
+                                sendEvent('chunk', { type: 'chunk', text: part.text, delta: part.text });
+                            }
+                        }
+
+                        if (part.functionCall && part.functionCall.name) {
+                            collectedFunctionCalls.push({
+                                id: part.functionCall.id || `vc_${crypto.randomUUID().substring(0, 8)}`,
+                                name: part.functionCall.name,
+                                args: (part.functionCall.args && typeof part.functionCall.args === 'object') ? part.functionCall.args : {},
+                                thoughtSignature: part.thoughtSignature
+                            });
+                        }
+                    }
+                };
+
+                while (true) {
+                    if (isAborted?.()) {
+                        try { await reader.cancel(); } catch {}
+                        break;
+                    }
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    sseBuffer += decoder.decode(value, { stream: true });
+
+                    const lines = sseBuffer.split(/\r?\n/);
+                    sseBuffer = lines.pop() || '';
+                    for (const line of lines) {
+                        const trimmed = line.trim();
+                        if (trimmed.startsWith('data:')) {
+                            processSseChunk(trimmed.slice(5).trim());
+                        }
+                    }
+                }
+                if (sseBuffer.trim().startsWith('data:')) {
+                    processSseChunk(sseBuffer.trim().slice(5).trim());
+                }
+
+                if (assistantMsg.usage && (loopPromptTokens || loopOutputTokens || loopTotalTokens)) {
+                    assistantMsg.usage.inputTokens = (assistantMsg.usage.inputTokens || 0) + loopPromptTokens;
+                    assistantMsg.usage.outputTokens = (assistantMsg.usage.outputTokens || 0) + loopOutputTokens;
+                    assistantMsg.usage.totalTokens = (assistantMsg.usage.totalTokens || 0) + loopTotalTokens;
+                }
+
+                // Anti-Hallucination Zero-Tool Guardrail on first loop
+                if (
+                    collectedFunctionCalls.length === 0 &&
+                    (assistantMsg.toolCalls?.length || 0) === 0 &&
+                    !guardrailRetried &&
+                    this.shouldForceToolExecution(userPrompt, turnText, session)
+                ) {
+                    guardrailRetried = true;
+                    assistantMsg.guardrailTriggered = true;
+                    forceRequiredToolChoice = true;
+                    vertexContents.push({
+                        role: 'user',
+                        parts: [{ text: 'CRITICAL GUARDRAIL: You did not invoke any tool for this turn. You MUST call the appropriate Stigix tool to execute the action or verify live node state before answering. Never assume or fabricate results.' }]
+                    });
+                    continueLoop = true;
+                    continue;
+                }
+
+                // Flush deferred text if guardrail did not trigger
+                if (deferTextForGuardrail && turnText) {
+                    assistantMsg.content += turnText;
+                    sendEvent('chunk', { type: 'chunk', text: turnText, delta: turnText });
+                }
+
+                // Execute collected tool calls
+                if (collectedFunctionCalls.length > 0) {
+                    // Push exact raw model parts (preserving thought & thoughtSignature)
+                    vertexContents.push({
+                        role: 'model',
+                        parts: rawModelParts
+                    });
+
+                    const functionResponseParts: any[] = [];
+
+                    for (const fc of collectedFunctionCalls) {
+                        const toolCall: CopilotToolCall = {
+                            id: fc.id,
+                            tool: fc.name,
+                            name: fc.name,
+                            input: fc.args,
+                            status: 'running',
+                            thoughtSignature: fc.thoughtSignature
+                        };
+                        assistantMsg.toolCalls?.push(toolCall);
+
+                        sendEvent('tool_call', {
+                            type: 'tool_call',
+                            toolCall
+                        });
+
+                        const execStart = Date.now();
+                        const apiTrace: ApiCallTrace[] = [];
+                        const result = await executeCopilotTool(toolCall.tool, fc.args, {
+                            ...this.executionContext,
+                            _apiTrace: apiTrace
+                        });
+                        const dur = Date.now() - execStart;
+
+                        toolCall.output = result;
+                        toolCall.durationMs = dur;
+                        toolCall.apiCalls = apiTrace;
+                        toolCall.status = result?.error ? 'failed' : 'completed';
+                        toolCall.error = result?.error;
+
+                        sendEvent('tool_call', {
+                            type: 'tool_call',
+                            toolCall
+                        });
+
+                        const payloadObj = apiTrace.length > 0 && result && typeof result === 'object' && !Array.isArray(result)
+                            ? { _api_calls: apiTrace, ...result }
+                            : (result && typeof result === 'object' && !Array.isArray(result) ? result : { result });
+
+                        functionResponseParts.push({
+                            functionResponse: {
+                                name: fc.name,
+                                response: payloadObj
+                            }
+                        });
+                    }
+
+                    vertexContents.push({
+                        role: 'user',
+                        parts: functionResponseParts
+                    });
+
+                    continueLoop = true;
+                }
+            } catch (streamErr: any) {
+                const errMsg = streamErr?.message || String(streamErr);
+                sendEvent('error', { type: 'error', error: `Vertex AI stream failure: ${errMsg}`, message: `Vertex AI stream failure: ${errMsg}` });
+                assistantMsg.content += `\n\n⚠️ **Error:** ${errMsg}`;
+                break;
+            }
+        }
     }
 
     /**
@@ -1146,20 +1912,44 @@ YOUR ROLE & MANDATORY RELIABILITY RULES:
 
         const hasAnthropicKey = Boolean(this.config.apiKey && this.config.apiKey.startsWith('sk-ant-'));
         const hasDeepseekKey = Boolean(this.config.deepseekApiKey || (this.config.apiKey && !this.config.apiKey.startsWith('sk-ant-')));
+        const hasVertexConfig = Boolean((this.config.vertexProjectId || '').trim() && (this.config.vertexCredentials || '').trim());
 
-        if (model.startsWith('claude-') && !hasAnthropicKey && hasDeepseekKey) {
-            model = this.config.defaultModel?.startsWith('deepseek-') ? this.config.defaultModel : 'deepseek-chat';
-        } else if (model.startsWith('deepseek-') && !hasDeepseekKey && hasAnthropicKey) {
-            model = this.config.defaultModel?.startsWith('claude-') ? this.config.defaultModel : 'claude-sonnet-4-5-20250929';
+        if (model.startsWith('claude-') && !hasAnthropicKey) {
+            if (this.config.provider === 'vertex' && hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            } else if (hasDeepseekKey) {
+                model = this.config.defaultModel?.startsWith('deepseek-') ? this.config.defaultModel : 'deepseek-chat';
+            } else if (hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            }
+        } else if (model.startsWith('deepseek-') && !hasDeepseekKey) {
+            if (this.config.provider === 'vertex' && hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            } else if (hasAnthropicKey) {
+                model = this.config.defaultModel?.startsWith('claude-') ? this.config.defaultModel : 'claude-sonnet-4-5-20250929';
+            } else if (hasVertexConfig) {
+                model = this.config.defaultModel?.startsWith('gemini-') ? this.config.defaultModel : 'gemini-3.8-flash';
+            }
+        } else if (model.startsWith('gemini-') && !hasVertexConfig) {
+            if (hasAnthropicKey) {
+                model = this.config.defaultModel?.startsWith('claude-') ? this.config.defaultModel : 'claude-sonnet-4-5-20250929';
+            } else if (hasDeepseekKey) {
+                model = this.config.defaultModel?.startsWith('deepseek-') ? this.config.defaultModel : 'deepseek-chat';
+            }
         }
 
         const isDeepSeek = model.startsWith('deepseek-');
-        const activeProvider: AiProvider = isDeepSeek ? 'deepseek' : 'anthropic';
+        const isVertex = model.startsWith('gemini-');
+        const activeProvider: AiProvider = isVertex ? 'vertex' : (isDeepSeek ? 'deepseek' : 'anthropic');
         const activeApiKey = isDeepSeek
             ? (this.config.deepseekApiKey || (this.config.apiKey?.startsWith('sk-ant-') ? '' : this.config.apiKey))
             : (this.config.apiKey?.startsWith('sk-ant-') ? this.config.apiKey : '');
 
-        if (!activeApiKey) {
+        if (activeProvider === 'vertex') {
+            if (!hasVertexConfig) {
+                throw new Error('GCP Vertex AI is not configured. Please configure Project ID and credentials in Settings ➔ AI & Copilot.');
+            }
+        } else if (!activeApiKey) {
             const providerName = isDeepSeek ? 'DeepSeek' : 'Anthropic';
             throw new Error(`No ${providerName} API key is configured. Please configure an API key in Settings ➔ AI & Copilot.`);
         }
@@ -1235,7 +2025,56 @@ Rules:
 
         const startTime = Date.now();
 
-        if (activeProvider === 'deepseek') {
+        if (activeProvider === 'vertex') {
+            const projectId = (this.config.vertexProjectId || '').trim();
+            const location = (this.config.vertexLocation || 'global').trim() || 'global';
+            const { token, authType } = await this.getVertexAccessToken();
+            const url = this.getVertexEndpointUrl(projectId, location, model, 'generateContent');
+
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: this.buildVertexHeaders(token, projectId, authType),
+                body: JSON.stringify({
+                    systemInstruction: { parts: [{ text: systemPrompt }] },
+                    contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+                    generationConfig: { maxOutputTokens: 1200 }
+                })
+            });
+
+            if (!response.ok) {
+                const errBody: any = await response.json().catch(() => ({}));
+                throw new Error(errBody?.error?.message || `Vertex AI API error (HTTP ${response.status})`);
+            }
+
+            const data: any = await response.json();
+            const parts = data.candidates?.[0]?.content?.parts || [];
+            const text = parts
+                .filter((p: any) => !p.thought && typeof p.text === 'string')
+                .map((p: any) => p.text)
+                .join('')
+                .trim();
+            const reasoning = parts
+                .filter((p: any) => p.thought && typeof p.text === 'string')
+                .map((p: any) => p.text)
+                .join('')
+                .trim() || undefined;
+            const inTok = data.usageMetadata?.promptTokenCount || 0;
+            const outTok = data.usageMetadata?.candidatesTokenCount || 0;
+            const totalTok = data.usageMetadata?.totalTokenCount || (inTok + outTok);
+
+            return {
+                analysis: text || 'No analysis returned by model.',
+                reasoning,
+                model,
+                provider: 'vertex',
+                durationMs: Date.now() - startTime,
+                usage: {
+                    inputTokens: inTok,
+                    outputTokens: outTok,
+                    totalTokens: totalTok
+                }
+            };
+        } else if (activeProvider === 'deepseek') {
             const response = await fetch('https://api.deepseek.com/chat/completions', {
                 method: 'POST',
                 headers: {

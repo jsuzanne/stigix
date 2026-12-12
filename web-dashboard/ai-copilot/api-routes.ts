@@ -23,10 +23,24 @@ export function createAiCopilotRouter(aiManager: AiManager): Router {
     // POST /api/copilot/config — Update AI configuration
     router.post('/config', (req: Request, res: Response) => {
         try {
-            const { apiKey, deepseekApiKey, provider, defaultModel, requireConfirmation, enabled, systemPromptCustom } = req.body;
+            const {
+                apiKey,
+                deepseekApiKey,
+                vertexProjectId,
+                vertexLocation,
+                vertexCredentials,
+                provider,
+                defaultModel,
+                requireConfirmation,
+                enabled,
+                systemPromptCustom
+            } = req.body;
             const updated = aiManager.saveConfig({
                 ...(apiKey !== undefined ? { apiKey: String(apiKey).trim() } : {}),
                 ...(deepseekApiKey !== undefined ? { deepseekApiKey: String(deepseekApiKey).trim() } : {}),
+                ...(vertexProjectId !== undefined ? { vertexProjectId: String(vertexProjectId).trim() } : {}),
+                ...(vertexLocation !== undefined ? { vertexLocation: String(vertexLocation).trim() } : {}),
+                ...(vertexCredentials !== undefined ? { vertexCredentials: String(vertexCredentials).trim() } : {}),
                 ...(provider !== undefined ? { provider } : {}),
                 ...(defaultModel ? { defaultModel: String(defaultModel).trim() } : {}),
                 ...(requireConfirmation !== undefined ? { requireConfirmation: Boolean(requireConfirmation) } : {}),
@@ -39,12 +53,28 @@ export function createAiCopilotRouter(aiManager: AiManager): Router {
         }
     });
 
-    // POST /api/copilot/test-key — Test an Anthropic or DeepSeek API Key
+    // POST /api/copilot/test-key — Test an Anthropic, DeepSeek, or GCP Vertex AI credential
     router.post('/test-key', async (req: Request, res: Response) => {
         try {
-            const { apiKey, provider } = req.body;
-            const result = await aiManager.testApiKey(String(apiKey || '').trim(), provider);
-            res.json({ success: result.valid, valid: result.valid, provider: result.provider, error: result.error, models: result.models });
+            const { apiKey, provider, vertexProjectId, vertexLocation, vertexCredentials, model } = req.body;
+            const result = await aiManager.testApiKey(
+                String(apiKey || '').trim(),
+                provider,
+                provider === 'vertex' ? {
+                    projectId: vertexProjectId !== undefined ? String(vertexProjectId).trim() : undefined,
+                    location: vertexLocation !== undefined ? String(vertexLocation).trim() : undefined,
+                    credentials: vertexCredentials !== undefined ? String(vertexCredentials).trim() : undefined,
+                    model: model !== undefined ? String(model).trim() : undefined
+                } : undefined
+            );
+            res.json({
+                success: result.valid,
+                valid: result.valid,
+                provider: result.provider,
+                authType: result.authType,
+                error: result.error,
+                models: result.models
+            });
         } catch (e: any) {
             res.status(500).json({ success: false, valid: false, error: e.message });
         }

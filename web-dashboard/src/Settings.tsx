@@ -767,8 +767,11 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
     const [isTogglingMcp, setIsTogglingMcp] = useState(false);
     const [mcpHistory, setMcpHistory] = useState<{ entries: any[]; stats: { totalCalls: number; errorCount: number; avgDuration: number } } | null>(null);
     const [copilotConfig, setCopilotConfig] = useState<any>(null);
-    const [copilotProvider, setCopilotProvider] = useState<'anthropic' | 'deepseek'>('anthropic');
+    const [copilotProvider, setCopilotProvider] = useState<'anthropic' | 'deepseek' | 'vertex'>('anthropic');
     const [copilotApiKey, setCopilotApiKey] = useState('');
+    const [vertexProjectId, setVertexProjectId] = useState('');
+    const [vertexLocation, setVertexLocation] = useState('global');
+    const [vertexCredentials, setVertexCredentials] = useState('');
     const [isSavingCopilot, setIsSavingCopilot] = useState(false);
     const [isTestingCopilot, setIsTestingCopilot] = useState(false);
     const [customGuidelines, setCustomGuidelines] = useState('');
@@ -984,7 +987,10 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
                         const cfg = data.config || data;
                         setCopilotConfig(cfg);
                         if (cfg.provider) setCopilotProvider(cfg.provider);
-                        else if (cfg.hasDeepseekKey && !cfg.hasKey) setCopilotProvider('deepseek');
+                        else if (cfg.hasDeepseekKey && !cfg.hasAnthropicKey) setCopilotProvider('deepseek');
+                        else if (cfg.hasVertexConfig && !cfg.hasAnthropicKey) setCopilotProvider('vertex');
+                        if (cfg.vertexProjectId !== undefined) setVertexProjectId(cfg.vertexProjectId || '');
+                        if (cfg.vertexLocation !== undefined) setVertexLocation(cfg.vertexLocation || 'global');
                         if (cfg.systemPromptCustom !== undefined) setCustomGuidelines(cfg.systemPromptCustom || '');
                     }
                 })
@@ -7732,8 +7738,15 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
                                     <div>
                                         <div className="flex items-center gap-3">
                                             <h2 className="text-lg font-black text-text-primary tracking-tight">Stigix In-App AI Copilot</h2>
-                                            <span className="px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-wider bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                                                {copilotProvider === 'deepseek' ? 'BYOK DeepSeek' : 'BYOK Claude'}
+                                            <span className={cn(
+                                                "px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-wider border",
+                                                copilotProvider === 'vertex'
+                                                    ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                                                    : (copilotProvider === 'deepseek'
+                                                        ? "bg-indigo-500/10 text-indigo-400 border-indigo-500/20"
+                                                        : "bg-blue-500/10 text-blue-400 border-blue-500/20")
+                                            )}>
+                                                {copilotProvider === 'vertex' ? 'GCP Vertex AI' : (copilotProvider === 'deepseek' ? 'BYOK DeepSeek' : 'BYOK Claude')}
                                             </span>
                                         </div>
                                         <p className="text-[10px] font-bold text-text-muted tracking-widest mt-0.5 opacity-70">
@@ -7755,7 +7768,7 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
                             </div>
 
                             {/* Provider Selection Tabs */}
-                            <div className="flex bg-card-secondary/70 p-1 rounded-xl border border-border mb-4 max-w-md">
+                            <div className="flex bg-card-secondary/70 p-1 rounded-xl border border-border mb-4 max-w-xl">
                                 <button
                                     type="button"
                                     onClick={async () => {
@@ -7810,9 +7823,213 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
                                 >
                                     DeepSeek (V3 / R1)
                                 </button>
+                                <button
+                                    type="button"
+                                    onClick={async () => {
+                                        setCopilotProvider('vertex');
+                                        try {
+                                            const res = await apiFetch('/api/copilot/config', {
+                                                method: 'POST',
+                                                headers: authHeaders,
+                                                body: JSON.stringify({ provider: 'vertex' })
+                                            });
+                                            if (res.ok) {
+                                                const d = await res.json();
+                                                setCopilotConfig(d.config || d);
+                                                onUpdateCopilotConfig?.();
+                                            }
+                                        } catch {}
+                                    }}
+                                    className={cn(
+                                        "flex-1 py-1.5 text-xs font-black rounded-lg transition-all",
+                                        copilotProvider === 'vertex'
+                                            ? "bg-emerald-600 text-white shadow-sm"
+                                            : "text-text-muted hover:text-text-primary"
+                                    )}
+                                >
+                                    GCP Vertex AI (Gemini)
+                                </button>
                             </div>
 
                             <div className="space-y-4">
+                                {copilotProvider === 'vertex' ? (
+                                    <div className="bg-card-secondary/30 border border-border rounded-xl p-4 space-y-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <label className="text-xs font-black uppercase tracking-wider text-text-primary">
+                                                GCP Vertex AI Project &amp; Credentials
+                                            </label>
+                                            {copilotConfig?.hasVertexConfig && (
+                                                <span className="text-[11px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+                                                    Active: {copilotConfig.maskedVertexCredentials || copilotConfig.vertexProjectId}
+                                                </span>
+                                            )}
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <div className="space-y-1">
+                                                <label className="text-[10px] font-bold uppercase tracking-wider text-text-muted">
+                                                    GCP Project ID
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    value={vertexProjectId}
+                                                    onChange={(e) => setVertexProjectId(e.target.value)}
+                                                    placeholder="my-gcp-project-id"
+                                                    className="w-full bg-card border border-border focus:border-emerald-500 rounded-xl px-3.5 py-2 text-xs font-mono text-text-primary focus:outline-none shadow-inner"
+                                                />
+                                            </div>
+                                            <div className="space-y-1">
+                                                <label className="text-[10px] font-bold uppercase tracking-wider text-text-muted">
+                                                    Vertex AI Location
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    value={vertexLocation}
+                                                    onChange={(e) => setVertexLocation(e.target.value)}
+                                                    placeholder="global (recommended for Gemini 3.8 / 4)"
+                                                    className="w-full bg-card border border-border focus:border-emerald-500 rounded-xl px-3.5 py-2 text-xs font-mono text-text-primary focus:outline-none shadow-inner"
+                                                />
+                                            </div>
+                                        </div>
+
+                                        <div className="space-y-1.5">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <label className="text-[10px] font-bold uppercase tracking-wider text-text-muted">
+                                                    Credentials (gcloud ADC JSON, Service Account JSON, or Access Token)
+                                                </label>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        navigator.clipboard?.writeText('gcloud auth application-default login && pbcopy < ~/.config/gcloud/application_default_credentials.json');
+                                                        toast.success('Copied Mac gcloud ADC command to clipboard!');
+                                                    }}
+                                                    className="text-[10px] font-mono text-emerald-400 hover:text-emerald-300 underline underline-offset-2"
+                                                >
+                                                    Copy Mac gcloud ADC command
+                                                </button>
+                                            </div>
+                                            <textarea
+                                                rows={4}
+                                                value={vertexCredentials}
+                                                onChange={(e) => setVertexCredentials(e.target.value)}
+                                                placeholder={
+                                                    copilotConfig?.hasVertexConfig
+                                                        ? "Paste new gcloud ADC JSON, Service Account JSON, or `gcloud auth print-access-token` output to replace..."
+                                                        : 'Paste ~/.config/gcloud/application_default_credentials.json (recommended), a Service Account JSON key, or a Bearer token (ya29...)'
+                                                }
+                                                className="w-full bg-card border border-border focus:border-emerald-500 rounded-xl px-3.5 py-2 text-xs font-mono text-text-primary focus:outline-none shadow-inner resize-y"
+                                            />
+                                        </div>
+
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={async () => {
+                                                    setIsTestingCopilot(true);
+                                                    try {
+                                                        const res = await apiFetch('/api/copilot/test-key', {
+                                                            method: 'POST',
+                                                            headers: authHeaders,
+                                                            body: JSON.stringify({
+                                                                provider: 'vertex',
+                                                                vertexProjectId: vertexProjectId.trim(),
+                                                                vertexLocation: vertexLocation.trim() || 'global',
+                                                                ...(vertexCredentials.trim() ? { vertexCredentials: vertexCredentials.trim() } : {})
+                                                            })
+                                                        });
+                                                        const d = await res.json();
+                                                        if (d.success || d.valid) {
+                                                            toast.success(`GCP Vertex AI validated (${d.authType || 'OAuth2'})!`);
+                                                        } else {
+                                                            toast.error(`Validation failed: ${d.error}`);
+                                                        }
+                                                    } catch (e: any) {
+                                                        toast.error(e.message || 'Test failed');
+                                                    } finally {
+                                                        setIsTestingCopilot(false);
+                                                    }
+                                                }}
+                                                disabled={(!vertexCredentials.trim() && !copilotConfig?.hasVertexConfig) || isTestingCopilot}
+                                                className="px-3 py-2 bg-card-secondary hover:bg-card-hover border border-border text-text-secondary text-xs font-bold rounded-xl transition-all disabled:opacity-50"
+                                            >
+                                                {isTestingCopilot ? 'Testing...' : 'Test Connection'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={async () => {
+                                                    if (!vertexProjectId.trim() && !vertexCredentials.trim()) return;
+                                                    setIsSavingCopilot(true);
+                                                    try {
+                                                        const bodyPayload: any = {
+                                                            provider: 'vertex',
+                                                            vertexProjectId: vertexProjectId.trim(),
+                                                            vertexLocation: vertexLocation.trim() || 'global',
+                                                            ...(vertexCredentials.trim() ? { vertexCredentials: vertexCredentials.trim() } : {})
+                                                        };
+                                                        if (!(copilotConfig?.defaultModel || '').startsWith('gemini-')) {
+                                                            bodyPayload.defaultModel = 'gemini-3.8-flash';
+                                                        }
+                                                        const res = await apiFetch('/api/copilot/config', {
+                                                            method: 'POST',
+                                                            headers: authHeaders,
+                                                            body: JSON.stringify(bodyPayload)
+                                                        });
+                                                        if (res.ok) {
+                                                            const d = await res.json();
+                                                            const cfg = d.config || d;
+                                                            setCopilotConfig(cfg);
+                                                            if (cfg.vertexProjectId) setVertexProjectId(cfg.vertexProjectId);
+                                                            if (cfg.vertexLocation) setVertexLocation(cfg.vertexLocation);
+                                                            setVertexCredentials('');
+                                                            toast.success('GCP Vertex AI configuration saved!');
+                                                            onUpdateCopilotConfig?.();
+                                                        } else {
+                                                            toast.error('Failed to save Vertex AI config');
+                                                        }
+                                                    } catch (e: any) {
+                                                        toast.error(e.message || 'Error saving Vertex AI config');
+                                                    } finally {
+                                                        setIsSavingCopilot(false);
+                                                    }
+                                                }}
+                                                disabled={(!vertexProjectId.trim() && !vertexCredentials.trim()) || isSavingCopilot}
+                                                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black rounded-xl transition-all shadow-md active:scale-95 disabled:opacity-50"
+                                            >
+                                                {isSavingCopilot ? 'Saving...' : 'Save Vertex Config'}
+                                            </button>
+                                            {copilotConfig?.hasVertexConfig && (
+                                                <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        if (!confirm('Are you sure you want to remove your GCP Vertex AI credentials?')) return;
+                                                        try {
+                                                            const res = await apiFetch('/api/copilot/config', {
+                                                                method: 'POST',
+                                                                headers: authHeaders,
+                                                                body: JSON.stringify({ vertexCredentials: '', vertexProjectId: '' })
+                                                            });
+                                                            if (res.ok) {
+                                                                const d = await res.json();
+                                                                setCopilotConfig(d.config || d);
+                                                                setVertexProjectId('');
+                                                                setVertexCredentials('');
+                                                                toast.success('GCP Vertex AI credentials removed');
+                                                                onUpdateCopilotConfig?.();
+                                                            }
+                                                        } catch {}
+                                                    }}
+                                                    className="px-3 py-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 text-xs font-bold rounded-xl transition-all"
+                                                >
+                                                    Remove Credentials
+                                                </button>
+                                            )}
+                                        </div>
+
+                                        <p className="text-[11px] text-text-muted leading-relaxed">
+                                            Saved securely in <code className="font-mono text-text-primary">config/ai-config.json</code> (chmod 600). Supports <code className="font-mono text-text-primary">gcloud auth application-default login</code> (auto-refreshes OAuth2 tokens), Service Account JSON, or short-lived <code className="font-mono text-text-primary">gcloud auth print-access-token</code>.
+                                        </p>
+                                    </div>
+                                ) : (
                                 <div className="bg-card-secondary/30 border border-border rounded-xl p-4 space-y-3">
                                     <div className="flex items-center justify-between">
                                         <label className="text-xs font-black uppercase tracking-wider text-text-primary">
@@ -7944,6 +8161,7 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
                                         Saved securely in <code className="font-mono text-text-primary">config/ai-config.json</code> (chmod 600). Direct proxy to {copilotProvider === 'deepseek' ? 'DeepSeek API' : 'Anthropic API'} — zero log sharing or retention.
                                     </p>
                                 </div>
+                                )}
 
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                     <div className="bg-card-secondary/30 border border-border rounded-xl p-4 space-y-2">
@@ -7951,23 +8169,24 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
                                             Default AI Model
                                         </label>
                                         <StigixSelect
-                                            value={copilotConfig?.defaultModel || (copilotProvider === 'deepseek' ? 'deepseek-chat' : 'claude-sonnet-4-5-20250929')}
+                                            value={copilotConfig?.defaultModel || (copilotProvider === 'vertex' ? 'gemini-3.8-flash' : (copilotProvider === 'deepseek' ? 'deepseek-chat' : 'claude-sonnet-4-5-20250929'))}
                                             onChange={async (model) => {
-                                                const isDs = model.startsWith('deepseek-');
+                                                const nextProvider = model.startsWith('gemini-')
+                                                    ? 'vertex'
+                                                    : (model.startsWith('deepseek-') ? 'deepseek' : 'anthropic');
                                                 try {
                                                     const res = await apiFetch('/api/copilot/config', {
                                                         method: 'POST',
                                                         headers: authHeaders,
                                                         body: JSON.stringify({
                                                             defaultModel: model,
-                                                            provider: isDs ? 'deepseek' : 'anthropic'
+                                                            provider: nextProvider
                                                         })
                                                     });
                                                     if (res.ok) {
                                                         const d = await res.json();
                                                         setCopilotConfig(d.config || d);
-                                                        if (isDs) setCopilotProvider('deepseek');
-                                                        else setCopilotProvider('anthropic');
+                                                        setCopilotProvider(nextProvider);
                                                         toast.success(`Default model set to ${model}`);
                                                     }
                                                 } catch {}
@@ -7991,6 +8210,15 @@ export default function Settings({ token, uiConfig, onUpdateUIConfig, onUpdateCo
                                                     options: [
                                                         { value: 'deepseek-chat', label: 'DeepSeek-V3', sublabel: 'Chat + Tools' },
                                                         { value: 'deepseek-reasoner', label: 'DeepSeek-R1', sublabel: 'Reasoner / Thought Chain' },
+                                                    ]
+                                                },
+                                                {
+                                                    label: 'GCP Vertex AI (Gemini)',
+                                                    options: [
+                                                        { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Fast', sublabel: 'Vertex AI • Agentic Tool Calling' },
+                                                        { value: 'gemini-4-neon', label: 'Gemini 4 Neon', badge: 'Balanced', sublabel: 'Vertex AI • Next-Gen Gemini 4' },
+                                                        { value: 'gemini-4-argon', label: 'Gemini 4 Argon', badge: 'Flagship', sublabel: 'Vertex AI • 1M Unified Context' },
+                                                        { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', sublabel: 'Vertex AI • Deep Reasoning' },
                                                     ]
                                                 }
                                             ]}
