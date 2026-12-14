@@ -199,8 +199,13 @@ export class MagicJoinManager {
         const ipToIface = new Map<string, string>();
         try {
             const nets = os.networkInterfaces();
+            const ignoredPrefixes = [
+                'lo', 'docker', 'veth', 'br-', 'virbr', 'vnet',
+                'lxcbr', 'lxdbr', 'incusbr', 'podman', 'cni',
+                'flannel', 'kube-', 'cali', 'cilium', 'vboxnet', 'vmnet'
+            ];
             for (const name of Object.keys(nets)) {
-                if (['lo', 'docker', 'veth', 'br-'].some(b => name.startsWith(b))) continue;
+                if (ignoredPrefixes.some(b => name.startsWith(b))) continue;
                 for (const netInfo of nets[name] || []) {
                     if (netInfo.family === 'IPv4' && !netInfo.internal) {
                         ipToIface.set(netInfo.address, name);

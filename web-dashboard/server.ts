@@ -20591,10 +20591,23 @@ async function executeJoinWithToken(req: any, res: any) {
         }
 
         const rawEndpoints: string[] = Array.isArray(payload.endpoints) ? payload.endpoints : [];
+        const localIps = new Set<string>();
+        try {
+            const nets = os.networkInterfaces();
+            for (const ifaceList of Object.values(nets)) {
+                for (const netInfo of ifaceList || []) {
+                    if (netInfo.address) {
+                        localIps.add(netInfo.address.toLowerCase().split('%')[0]);
+                    }
+                }
+            }
+        } catch {}
+        const myPort = String(PORT);
         const endpoints = rawEndpoints.filter((ep) => {
             try {
                 const u = new URL(ep);
                 const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+                const epPort = u.port || (u.protocol === 'https:' ? '443' : '80');
                 if (
                     h === '127.0.0.1' ||
                     h === 'localhost' ||
@@ -20604,6 +20617,10 @@ async function executeJoinWithToken(req: any, res: any) {
                     h.startsWith('169.254.') ||
                     h.startsWith('stx-')
                 ) {
+                    return false;
+                }
+                if (localIps.has(h) && epPort === myPort) {
+                    log('REGISTRY', `Skipping self-referencing Leader candidate endpoint ${ep} (matches local interface IP ${h}:${epPort})`);
                     return false;
                 }
                 return u.protocol === 'http:' || u.protocol === 'https:';

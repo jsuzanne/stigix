@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-14
+
+### Fixed
+- **Magic Join Self-Loopback & KVM/Virtual Bridge Filtering (`web-dashboard/magic-join-manager.ts`, `web-dashboard/server.ts`)**:
+  - Excluded virtual/local host bridge interfaces (`virbr*`, `vnet*`, `lxcbr*`, `lxdbr*`, `incusbr*`, `podman*`, `cni*`, `flannel*`, `kube-*`, `cali*`, `cilium*`, `vboxnet*`, `vmnet*`) from Leader Magic Join endpoint auto-detection (`detectLeaderEndpointsMeta`), preventing shared default bridge IPs such as libvirt's `192.168.122.1` from being advertised in join tokens.
+  - Added peer-side filtering of local host interface IPs (`os.networkInterfaces()`) matching the node's own listening port before parallel Leader endpoint probing, preventing Standalone peers on KVM/libvirt hosts from probing and redeeming join tokens against themselves (`ERR_INVALID_SIGNATURE`).
+
 ## [3.3.0] - 2026-12-12
 
 ### Added
